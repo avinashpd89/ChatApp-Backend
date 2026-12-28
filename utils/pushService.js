@@ -90,6 +90,19 @@ const initFirebase = () => {
     }
 };
 
+const FRONTEND_URL = (
+    process.env.FRONTEND_URL || "https://chatappreact-1x9r.onrender.com"
+).replace(/\/+$/, "");
+
+const resolveNotificationUrl = (rawUrl) => {
+    const target = rawUrl || "/";
+    if (/^https?:\/\//i.test(target)) {
+        return target;
+    }
+    const pathWithQuery = target.startsWith("/") ? target : `/${target}`;
+    return `${FRONTEND_URL}${pathWithQuery}`;
+};
+
 const toStringMap = (obj = {}) => {
     const result = {};
     for (const [key, value] of Object.entries(obj)) {
@@ -144,7 +157,7 @@ export const sendPushToUser = async (userId, options) => {
                         type,
                         requireInteraction: isCall,
                         data: {
-                            url: data.url || "/",
+                            url: resolveNotificationUrl(data.url),
                             chatId: data.chatId,
                             type,
                             callType: data.callType,
