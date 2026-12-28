@@ -24,9 +24,68 @@ export const getReceiverSocketIds = (receiverId) => {
 }
 
 const users = {}
+// Track pending incoming 1-on-1 calls so a killed/offline receiver can fetch the SDP offer on launch
+// and unanswered calls auto-cut after 60 seconds.
+const pendingCalls = {}
+const pendingMissedCalls = {}
+const PENDING_CALL_TTL_MS = 60 * 1000
 // Track active group calls: { roomId: [{ socketId, userId, name }] }
 const groupCalls = {}
-const MAX_CALL_PARTICIPANTS = 6;
+const MAX_CALL_PARTICIPANTS = 6
+
+const clearPendingCall = (receiverId) => {
+    const entry = pendingCalls[receiverId];
+    if (entry?.timeoutId) {
+        clearTimeout(entry.timeoutId);
+    }
+    delete pendingCalls[receiverId];
+};
+
+const recordMissedCall = (receiverId, callInfo) => {
+    if (!receiverId || !callInfo?.from) return;
+    const typeLabel = callInfo.callType === "video" ? "video" : "voice";
+    const callerName = callInfo.name || "Unknown";
+    const missedEntry = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        contactId: callInfo.from,
+        name: callerName,
+        profilepic: callInfo.profilepic || null,
+        type: callInfo.callType || "audio",
+        direction: "missed",
+        timestamp: new Date().toISOString(),
+    };
+
+    if (users[receiverId] && users[receiverId].length > 0) {
+        io.to(users[receiverId]).emit("missedCall", missedEntry);
+    } else {
+        if (!pendingMissedCalls[receiverId]) {
+            pendingMissedCalls[receiverId] = [];
+        }
+        pendingMissedCalls[receiverId].push(missedEntry);
+        // Keep last 50 queued missed calls per offline user
+        if (pendingMissedCalls[receiverId].length > 50) {
+            pendingMissedCalls[receiverId] = pendingMissedCalls[receiverId].slice(-50);
+        }
+    }
+
+    sendPushToUser(receiverId, {
+        title: "Missed call",
+        body: `${callerName} missed ${typeLabel} call`,
+        icon: callInfo.profilepic || "/vite.svg",
+        badge: "/vite.svg",
+        tag: `missed-call-${callInfo.from}`,
+        type: "missed_call",
+        data: {
+            type: "missed_call",
+            callerId: callInfo.from,
+            callerName,
+            callType: callInfo.callType || "audio",
+            timestamp: missedEntry.timestamp,
+        },
+    }).catch((err) => {
+        console.log("Error sending missed call push notification:", err.message);
+    });
+};;
 
 // used to listen events on server side.
 io.on("connection", (socket) => {
@@ -44,12 +103,50 @@ io.on("connection", (socket) => {
     // used to send the events to all connected users
     io.emit("getOnlineUsers", Object.keys(users));
 
+    // Deliver any missed calls that occurred while this user was offline
+    if (userId && pendingMissedCalls[userId] && pendingMissedCalls[userId].length > 0) {
+        const queued = pendingMissedCalls[userId];
+        delete pendingMissedCalls[userId];
+        queued.forEach((entry) => {
+            socket.emit("missedCall", entry);
+        });
+    }
+
     socket.on("callUser", (data) => {
         console.log("Server received callUser event:", data.from, "calling", data.userToCall);
         const { userToCall, signalData, from, name, callType, profilepic } = data;
+        // Cache the call offer so if the receiver's app was closed/killed and opens from FCM,
+        // it can request the latest SDP offer right after connecting.
+        if (userToCall) {
+            clearPendingCall(userToCall);
+            const timeoutId = setTimeout(() => {
+                const pending = pendingCalls[userToCall];
+                if (!pending || pending.from !== from) return;
+                console.log("Call timed out after 60s:", from, "->", userToCall);
+                clearPendingCall(userToCall);
+                if (users[from]) {
+                    io.to(users[from]).emit("callTimeout", { to: userToCall, reason: "no_answer" });
+                }
+                if (users[userToCall]) {
+                    io.to(users[userToCall]).emit("callTimeout", { from, reason: "missed" });
+                }
+                recordMissedCall(userToCall, pending);
+            }, PENDING_CALL_TTL_MS);
+
+            pendingCalls[userToCall] = {
+                from,
+                callerId: from,
+                name,
+                signal: signalData,
+                callType: callType || "audio",
+                profilepic,
+                timestamp: Date.now(),
+                timeoutId,
+            };
+        }
         if (users[userToCall]) {
             console.log("Target user found, emitting callUser to:", users[userToCall], "Type:", callType);
-            io.to(users[userToCall]).emit("callUser", { signal: signalData, from, name, callType, profilepic });
+            io.to(users[userToCall]).emit("callUser", { signal: signalData, from, callerId: from, name, callType, profilepic });
         } else {
             console.log("Target user NOT found in users list:", userToCall);
             console.log("Current online users:", Object.keys(users));
@@ -75,20 +172,54 @@ io.on("connection", (socket) => {
         });
     });
 
+    socket.on("requestCallSignal", (data) => {
+        const targetUserId = userId || data?.userId;
+        if (!targetUserId) return;
+        const pending = pendingCalls[targetUserId];
+        if (!pending) return;
+        if (Date.now() - pending.timestamp > PENDING_CALL_TTL_MS) {
+            delete pendingCalls[targetUserId];
+            return;
+        }
+        if (data?.callerId && pending.from !== data.callerId) {
+            return;
+        }
+        console.log("Replaying pending call signal to:", targetUserId, "from:", pending.from);
+        const { timeoutId, ...payload } = pending;
+        socket.emit("callUser", payload);
+    });
+
     socket.on("answerCall", (data) => {
         console.log("Server received answerCall event to:", data.to);
+        if (userId) {
+            clearPendingCall(userId);
+        }
         const target = users[data.to] ? users[data.to] : data.to;
         io.to(target).emit("callAccepted", data.signal);
     });
 
     socket.on("rejectCall", (data) => {
         console.log("Server received rejectCall event to:", data.to);
+        if (userId) {
+            clearPendingCall(userId);
+        }
         const target = users[data.to] ? users[data.to] : data.to;
         io.to(target).emit("callRejected");
     });
 
     socket.on("endCall", (data) => {
         console.log("Server received endCall event to:", data.to);
+        if (userId && pendingCalls[userId]) {
+            clearPendingCall(userId);
+        }
+        if (data?.to && pendingCalls[data.to]) {
+            const pending = pendingCalls[data.to];
+            clearPendingCall(data.to);
+            // If caller cancelled/ended before receiver answered, treat as missed call
+            if (pending.from === userId) {
+                recordMissedCall(data.to, pending);
+            }
+        }
         let targetSocketId = data.to;
         if (users[data.to]) {
             targetSocketId = users[data.to];
