@@ -2,6 +2,7 @@ import { Server } from "socket.io";
 import http from "http";
 import express from "express";
 import { sendPushToUser } from "../utils/pushService.js";
+import User from "../models/user.model.js";
 
 const app = express();
 
@@ -24,6 +25,44 @@ export const getReceiverSocketIds = (receiverId) => {
 }
 
 const users = {}
+
+// Emit getOnlineUsers to each connected user with blocked pairs filtered out
+// so blocked users always appear offline on both mobile app and web until unblocked.
+export const emitFilteredOnlineUsers = async () => {
+    try {
+        const onlineIds = Object.keys(users);
+        if (onlineIds.length === 0) return;
+
+        const userDocs = await User.find({ _id: { $in: onlineIds } })
+            .select("_id blockedUsers")
+            .lean();
+
+        const blockedByMap = new Map();
+        userDocs.forEach((doc) => {
+            const uid = doc._id.toString();
+            blockedByMap.set(
+                uid,
+                new Set((doc.blockedUsers || []).map((id) => id.toString()))
+            );
+        });
+
+        for (const uid of onlineIds) {
+            const sockets = users[uid];
+            if (!sockets || sockets.length === 0) continue;
+            const myBlocked = blockedByMap.get(uid) || new Set();
+            const visibleOnline = onlineIds.filter((otherId) => {
+                if (otherId === uid) return true;
+                if (myBlocked.has(otherId)) return false;
+                const otherBlocked = blockedByMap.get(otherId);
+                if (otherBlocked && otherBlocked.has(uid)) return false;
+                return true;
+            });
+            io.to(sockets).emit("getOnlineUsers", visibleOnline);
+        }
+    } catch (err) {
+        console.log("Error emitting filtered online users:", err.message);
+    }
+};
 // Track pending incoming 1-on-1 calls so a killed/offline receiver can fetch the SDP offer on launch
 // and unanswered calls auto-cut after 60 seconds.
 const pendingCalls = {}
@@ -100,8 +139,8 @@ io.on("connection", (socket) => {
         }
         console.log("User connected:", userId, "Sockets:", users[userId]);
     }
-    // used to send the events to all connected users
-    io.emit("getOnlineUsers", Object.keys(users));
+    // used to send filtered online status (blocked pairs always appear offline)
+    emitFilteredOnlineUsers();
 
     // Deliver any missed calls that occurred while this user was offline
     if (userId && pendingMissedCalls[userId] && pendingMissedCalls[userId].length > 0) {
@@ -110,6 +149,19 @@ io.on("connection", (socket) => {
         queued.forEach((entry) => {
             socket.emit("missedCall", entry);
         });
+    }
+
+    // Automatically replay any active pending incoming call offer so a receiver opening
+    // from a killed/closed state receives the SDP signal immediately upon connecting.
+    if (userId && pendingCalls[userId]) {
+        const pending = pendingCalls[userId];
+        if (Date.now() - pending.timestamp <= PENDING_CALL_TTL_MS) {
+            console.log("Auto-replaying pending call signal on connect to:", userId, "from:", pending.from);
+            const { timeoutId, ...payload } = pending;
+            socket.emit("callUser", payload);
+        } else {
+            clearPendingCall(userId);
+        }
     }
 
     socket.on("callUser", (data) => {
@@ -449,7 +501,7 @@ io.on("connection", (socket) => {
             }
         });
 
-        io.emit("getOnlineUsers", Object.keys(users));
+        emitFilteredOnlineUsers();
     })
 })
 

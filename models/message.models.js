@@ -34,6 +34,32 @@ const messageSchema = new mongoose.Schema({
     isDeletedForEveryone: {
         type: Boolean,
         default: false
+    },
+    isForwarded: {
+        type: Boolean,
+        default: false
+    },
+    replyTo: {
+        messageId: {
+            type: String,
+            default: null
+        },
+        senderId: {
+            type: String,
+            default: null
+        },
+        senderName: {
+            type: String,
+            default: null
+        },
+        message: {
+            type: String,
+            default: null
+        },
+        messageType: {
+            type: String,
+            default: 'text'
+        }
     }
 
 }, { timestamps: true });

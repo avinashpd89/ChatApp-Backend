@@ -3,6 +3,9 @@ import Conversation from "../models/conversation.model.js";
 import bcrypt from "bcrypt";
 import createTokenAndSaveCookie from "../jwt/generateToken.js";
 import Key from "../models/key.model.js";
+import Subscription from "../models/subscription.model.js";
+import DeviceToken from "../models/deviceToken.model.js";
+import { emitFilteredOnlineUsers } from "../SocketIO/server.js";
 
 // SIGN-UP
 export const signup = async (req, res) => {
@@ -184,7 +187,7 @@ export const updateUser = async (req, res) => {
             return res.status(404).json({ error: "User not found" });
         }
         if (name) user.name = name;
-        if (profilepic) user.profilepic = profilepic;
+        if (profilepic !== undefined) user.profilepic = profilepic;
         if (publicKey) user.publicKey = publicKey;
         await user.save();
         res.status(200).json({
@@ -233,16 +236,44 @@ export const updateOtherUser = async (req, res) => {
     }
 };
 
-// DELETE USER
+// DELETE USER (SELF)
 export const deleteUser = async (req, res) => {
     try {
         const { id } = req.params;
+        const currentUserId = req.user._id.toString();
+
+        if (!id || id !== currentUserId) {
+            return res.status(403).json({ error: "You can only delete your own account" });
+        }
+
         const user = await User.findById(id);
         if (!user) {
             return res.status(404).json({ error: "User not found" });
         }
+
+        // Remove references from other users' contacts & blocked lists and group memberships
+        await Promise.all([
+            User.updateMany(
+                {},
+                {
+                    $pull: {
+                        contacts: { userId: id },
+                        blockedUsers: id,
+                    },
+                }
+            ),
+            Conversation.updateMany(
+                { isGroup: true, members: id },
+                { $pull: { members: id } }
+            ),
+            Key.deleteMany({ userId: id }),
+            DeviceToken.deleteMany({ userId: id }),
+            Subscription.deleteMany({ userId: id }),
+        ]);
+
         await User.findByIdAndDelete(id);
-        res.status(200).json({ message: "User deleted successfully" });
+        res.clearCookie("jwt");
+        res.status(200).json({ message: "Account deleted successfully" });
     } catch (error) {
         console.log("Error in deleteUser: " + error);
         res.status(500).json({ error: "Internal server error" });
@@ -328,27 +359,96 @@ export const removeContact = async (req, res) => {
     }
 };
 
-// BLOCK USER
-export const blockUser = async (req, res) => {
+// GET BLOCKED USERS
+export const getBlockedUsers = async (req, res) => {
     try {
-        const { blockId } = req.body;
-        const currentUser = await User.findById(req.user._id);
+        const currentUser = await User.findById(req.user._id).populate(
+            "blockedUsers",
+            "_id name email profilepic"
+        );
 
         if (!currentUser) {
             return res.status(404).json({ error: "User not found" });
         }
 
-        if (!currentUser.blockedUsers.includes(blockId)) {
-            currentUser.blockedUsers.push(blockId);
+        res.status(200).json(currentUser.blockedUsers || []);
+    } catch (error) {
+        console.log("Error in getBlockedUsers: " + error);
+        res.status(500).json({ error: "Internal server error" });
+    }
+};
+
+// BLOCK USER
+export const blockUser = async (req, res) => {
+    try {
+        const { blockId } = req.body;
+        if (!blockId) {
+            return res.status(400).json({ error: "blockId is required" });
+        }
+        if (blockId.toString() === req.user._id.toString()) {
+            return res.status(400).json({ error: "You cannot block yourself" });
         }
 
-        // Use $pull for atomic removal (safer) or filter like this
-        currentUser.contacts = currentUser.contacts.filter(c => c.userId.toString() !== blockId);
+        const [currentUser, targetUser] = await Promise.all([
+            User.findById(req.user._id),
+            User.findById(blockId).select("_id name email profilepic"),
+        ]);
+
+        if (!currentUser) {
+            return res.status(404).json({ error: "User not found" });
+        }
+        if (!targetUser) {
+            return res.status(404).json({ error: "Target user not found" });
+        }
+
+        const alreadyBlocked = currentUser.blockedUsers.some(
+            (id) => id.toString() === blockId.toString()
+        );
+        if (!alreadyBlocked) {
+            currentUser.blockedUsers.push(targetUser._id);
+        }
+
+        currentUser.contacts = currentUser.contacts.filter(
+            (c) => c.userId.toString() !== blockId.toString()
+        );
 
         await currentUser.save();
-        res.status(200).json({ message: "User blocked successfully" });
+        emitFilteredOnlineUsers();
+        res.status(200).json({
+            message: "User blocked successfully",
+            blockedUser: targetUser,
+        });
     } catch (error) {
         console.log("Error in blockUser: " + error);
+        res.status(500).json({ error: "Internal server error" });
+    }
+};
+
+// UNBLOCK USER
+export const unblockUser = async (req, res) => {
+    try {
+        const { unblockId } = req.body;
+        if (!unblockId) {
+            return res.status(400).json({ error: "unblockId is required" });
+        }
+
+        const currentUser = await User.findById(req.user._id);
+        if (!currentUser) {
+            return res.status(404).json({ error: "User not found" });
+        }
+
+        currentUser.blockedUsers = currentUser.blockedUsers.filter(
+            (id) => id.toString() !== unblockId.toString()
+        );
+
+        await currentUser.save();
+        emitFilteredOnlineUsers();
+        res.status(200).json({
+            message: "User unblocked successfully",
+            unblockedUserId: unblockId,
+        });
+    } catch (error) {
+        console.log("Error in unblockUser: " + error);
         res.status(500).json({ error: "Internal server error" });
     }
 };

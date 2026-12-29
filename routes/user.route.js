@@ -1,5 +1,5 @@
 import express from "express";
-import { signup, login, logout, allUsers, getGroups, updateUser, updateOtherUser, deleteUser, addContact, removeContact, blockUser, publishKeys, fetchKeyBundle, getKeyCount } from "../controller/user.controller.js";
+import { signup, login, logout, allUsers, getGroups, updateUser, updateOtherUser, deleteUser, addContact, removeContact, getBlockedUsers, blockUser, unblockUser, publishKeys, fetchKeyBundle, getKeyCount } from "../controller/user.controller.js";
 import secureRoute from "../middleware/secureRoute.js";
 
 const router = express.Router()
@@ -13,7 +13,9 @@ router.put("/update/:id", secureRoute, updateOtherUser)
 router.delete("/delete/:id", secureRoute, deleteUser)
 router.post("/add", secureRoute, addContact)
 router.post("/remove-contact", secureRoute, removeContact)
+router.get("/blocked", secureRoute, getBlockedUsers)
 router.post("/block", secureRoute, blockUser)
+router.post("/unblock", secureRoute, unblockUser)
 // Signal Protocol Routes
 router.post("/keys/publish", secureRoute, publishKeys);
 router.get("/keys/count", secureRoute, getKeyCount);

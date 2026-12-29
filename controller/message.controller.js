@@ -77,7 +77,7 @@ export const createGroup = async (req, res) => {
 
 export const sendMessage = async (req, res) => {
     try {
-        const { message, messageType } = req.body;
+        const { message, messageType, replyTo, isForwarded } = req.body;
         const { id: targetId } = req.params;
         const senderId = req.user._id;
 
@@ -90,6 +90,27 @@ export const sendMessage = async (req, res) => {
         if (conversation) {
             isGroupMsg = true;
         } else {
+            // Check block status for 1-to-1 chat
+            const [sender, receiver] = await Promise.all([
+                User.findById(senderId).select("blockedUsers"),
+                User.findById(targetId).select("blockedUsers"),
+            ]);
+            if (!receiver) {
+                return res.status(404).json({ error: "Recipient not found" });
+            }
+            const senderBlockedReceiver = sender?.blockedUsers?.some(
+                (id) => id.toString() === targetId.toString()
+            );
+            const receiverBlockedSender = receiver?.blockedUsers?.some(
+                (id) => id.toString() === senderId.toString()
+            );
+            if (senderBlockedReceiver) {
+                return res.status(403).json({ error: "Unblock this user to send messages" });
+            }
+            if (receiverBlockedSender) {
+                return res.status(403).json({ error: "You cannot message this user" });
+            }
+
             // Logic for 1-to-1 chat
             conversation = await Conversation.findOne({
                 isGroup: false,
@@ -108,12 +129,25 @@ export const sendMessage = async (req, res) => {
         // receiverId in Message for groups will be the Conversation ID
         const receiverId = isGroupMsg ? targetId : targetId;
 
-        const newMessage = new Message({
+        const newMessageData = {
             senderId,
             receiverId,
             message,
-            messageType: messageType || 'text'
-        });
+            messageType: messageType || 'text',
+            isForwarded: Boolean(isForwarded)
+        };
+
+        if (replyTo && replyTo.messageId) {
+            newMessageData.replyTo = {
+                messageId: replyTo.messageId,
+                senderId: replyTo.senderId || null,
+                senderName: replyTo.senderName || null,
+                message: replyTo.message || null,
+                messageType: replyTo.messageType || 'text'
+            };
+        }
+
+        const newMessage = new Message(newMessageData);
 
         await newMessage.save();
 
