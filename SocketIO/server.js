@@ -167,6 +167,10 @@ io.on("connection", (socket) => {
     socket.on("callUser", (data) => {
         console.log("Server received callUser event:", data.from, "calling", data.userToCall);
         const { userToCall, signalData, from, name, callType, profilepic } = data;
+        // Clear any stale pending incoming call directed at the caller now that they are calling out.
+        if (from && pendingCalls[from]) {
+            clearPendingCall(from);
+        }
         // Cache the call offer so if the receiver's app was closed/killed and opens from FCM,
         // it can request the latest SDP offer right after connecting.
         if (userToCall) {
@@ -176,8 +180,9 @@ io.on("connection", (socket) => {
                 if (!pending || pending.from !== from) return;
                 console.log("Call timed out after 60s:", from, "->", userToCall);
                 clearPendingCall(userToCall);
-                if (users[from]) {
-                    io.to(users[from]).emit("callTimeout", { to: userToCall, reason: "no_answer" });
+                const callerTarget = users[from] ? users[from] : from;
+                if (callerTarget) {
+                    io.to(callerTarget).emit("callTimeout", { to: userToCall, reason: "no_answer" });
                 }
                 if (users[userToCall]) {
                     io.to(users[userToCall]).emit("callTimeout", { from, reason: "missed" });
@@ -230,7 +235,7 @@ io.on("connection", (socket) => {
         const pending = pendingCalls[targetUserId];
         if (!pending) return;
         if (Date.now() - pending.timestamp > PENDING_CALL_TTL_MS) {
-            delete pendingCalls[targetUserId];
+            clearPendingCall(targetUserId);
             return;
         }
         if (data?.callerId && pending.from !== data.callerId) {
@@ -448,6 +453,63 @@ io.on("connection", (socket) => {
             callerId,
             callerName,
             socketId: socket.id
+        });
+    });
+
+    socket.on("screen-share-status", (data) => {
+        const { to, roomId, isSharing } = data || {};
+        if (roomId) {
+            socket.to(roomId).emit("screen-share-status", {
+                userId,
+                socketId: socket.id,
+                isSharing: !!isSharing,
+            });
+        } else if (to && users[to]) {
+            io.to(users[to]).emit("screen-share-status", {
+                userId,
+                socketId: socket.id,
+                isSharing: !!isSharing,
+            });
+        }
+    });
+
+    socket.on("renegotiate-offer", (data) => {
+        const { to, targetSocketId, offer } = data || {};
+        if ((!to && !targetSocketId) || !offer) return;
+        const target = targetSocketId || (users[to] ? users[to] : to);
+        io.to(target).emit("renegotiate-offer", {
+            from: userId,
+            fromSocketId: socket.id,
+            offer,
+        });
+    });
+
+    socket.on("renegotiate-answer", (data) => {
+        const { to, targetSocketId, answer } = data || {};
+        if ((!to && !targetSocketId) || !answer) return;
+        const target = targetSocketId || (users[to] ? users[to] : to);
+        io.to(target).emit("renegotiate-answer", {
+            from: userId,
+            fromSocketId: socket.id,
+            answer,
+        });
+    });
+
+    socket.on("video-switch-request", (data) => {
+        const { to, fromName } = data || {};
+        if (!to || !users[to]) return;
+        io.to(users[to]).emit("video-switch-request", {
+            from: userId,
+            fromName: fromName || "User",
+        });
+    });
+
+    socket.on("video-switch-response", (data) => {
+        const { to, accepted } = data || {};
+        if (!to || !users[to]) return;
+        io.to(users[to]).emit("video-switch-response", {
+            from: userId,
+            accepted: !!accepted,
         });
     });
 
