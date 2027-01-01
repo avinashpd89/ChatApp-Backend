@@ -256,12 +256,25 @@ io.on("connection", (socket) => {
     });
 
     socket.on("rejectCall", (data) => {
-        console.log("Server received rejectCall event to:", data.to);
+        console.log("Server received rejectCall event to:", data?.to, "roomId:", data?.roomId, "isGroup:", data?.isGroup);
         if (userId) {
             clearPendingCall(userId);
         }
-        const target = users[data.to] ? users[data.to] : data.to;
-        io.to(target).emit("callRejected");
+        const target = users[data?.to] ? users[data.to] : data?.to;
+        if (data?.isGroup || data?.roomId) {
+            // Never cut an ongoing 1-on-1/group call when an invited user declines
+            if (target) {
+                io.to(target).emit("group-call-declined", {
+                    roomId: data.roomId,
+                    userId,
+                    name: data.name || "User",
+                });
+            }
+            return;
+        }
+        if (target) {
+            io.to(target).emit("callRejected");
+        }
     });
 
     socket.on("endCall", (data) => {
@@ -341,18 +354,20 @@ io.on("connection", (socket) => {
     });
 
     socket.on("join-group-call", (data) => {
-        const { roomId, userId, name } = data;
+        const { roomId, userId, name } = data || {};
+        if (!roomId) return;
         console.log(`User ${name} (${userId}) joining group call room ${roomId}`);
 
         if (!groupCalls[roomId]) {
             groupCalls[roomId] = [];
         }
 
-        // Check if user is already in the room to avoid duplicates
-        const existingParticipantIndex = groupCalls[roomId].findIndex(p => p.socketId === socket.id);
+        // Check if user is already in the room (by socketId or userId) to avoid duplicates
+        const existingParticipantIndex = groupCalls[roomId].findIndex(
+            (p) => p.socketId === socket.id || (userId && p.userId === userId)
+        );
         if (existingParticipantIndex !== -1) {
-            // Update info if needed, or just warn
-            console.log(`User ${userId} already in room ${roomId}, updating info.`);
+            console.log(`User ${userId} already in room ${roomId}, updating socket/info.`);
             groupCalls[roomId][existingParticipantIndex] = { socketId: socket.id, userId, name };
         } else {
             if (groupCalls[roomId].length >= MAX_CALL_PARTICIPANTS) {
@@ -377,10 +392,11 @@ io.on("connection", (socket) => {
         }));
 
         // Send existing participants to the new joiner
-        socket.emit("existing-participants", { participants: otherParticipants });
+        socket.emit("existing-participants", { roomId, participants: otherParticipants });
 
         // Notify existing participants about new joiner
         socket.to(roomId).emit("user-joined-call", {
+            roomId,
             socketId: socket.id,
             userId,
             name
@@ -388,7 +404,7 @@ io.on("connection", (socket) => {
     });
 
     socket.on("invite-to-call", (data) => {
-        const { roomId, userId, name, callType, inviteeId } = data;
+        const { roomId, userId, name, callType, inviteeId, existingPeerId } = data || {};
         if (!roomId || !inviteeId || inviteeId === userId) return;
 
         if (!groupCalls[roomId]) {
@@ -407,6 +423,26 @@ io.on("connection", (socket) => {
                 maxParticipants: MAX_CALL_PARTICIPANTS,
             });
             return;
+        }
+
+        // If this was a 1-on-1 call being upgraded to a group call, notify the other
+        // present user so they join the room and connect to newly added participant(s).
+        if (
+            existingPeerId &&
+            existingPeerId !== userId &&
+            existingPeerId !== inviteeId &&
+            !groupCalls[roomId].some(p => p.userId === existingPeerId)
+        ) {
+            if (users[existingPeerId]) {
+                console.log(`Upgrading 1-on-1 call for ${existingPeerId} into room ${roomId}`);
+                io.to(users[existingPeerId]).emit("call-upgraded-to-group", {
+                    roomId,
+                    callType: callType || "audio",
+                    fromUserId: userId,
+                    fromSocketId: socket.id,
+                    fromName: name || "Someone",
+                });
+            }
         }
 
         const alreadyInCall = groupCalls[roomId].some(p => p.userId === inviteeId);
